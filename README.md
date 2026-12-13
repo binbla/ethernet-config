@@ -2,7 +2,9 @@
 
 Android APP for configuring static IP on ethernet interface via USB ethernet adapter.
 
-**No root required** — uses [Shizuku](https://github.com/rikka-apps/Shizuku) for ADB-level network configuration.
+Two privilege backends are supported:
+- **Shizuku** (no root) — uses [Shizuku](https://github.com/rikka-apps/Shizuku) for ADB-level network configuration.
+- **Root** — uses the device `su` manager (Magisk / KernelSU / APatch).
 
 ## Use Case
 
@@ -13,7 +15,7 @@ Android APP for configuring static IP on ethernet interface via USB ethernet ada
 ## Features
 
 - 🔌 Auto-detect ethernet connection status
-- 🌐 Configure static IP / subnet mask / gateway / DNS via Shizuku
+- 🌐 Configure static IP / subnet mask / gateway / DNS via Shizuku or Root
 - 📡 Ping gateway connectivity test
 - 🔍 Auto-scan common switch management IPs (192.168.1.1, 192.168.0.1, etc.)
 - 🌍 Built-in WebView for switch management pages
@@ -23,7 +25,9 @@ Android APP for configuring static IP on ethernet interface via USB ethernet ada
 
 - Android 12+ (API 31+)
 - USB OTG ethernet adapter
-- [Shizuku](https://shizuku.rikka.app/) installed & running (one-time ADB setup)
+- Either:
+  - [Shizuku](https://shizuku.rikka.app/) installed & running (one-time ADB setup), **or**
+  - A rooted device with a working `su` manager
 
 ## Quick Start
 

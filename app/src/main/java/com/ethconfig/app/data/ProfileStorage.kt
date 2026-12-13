@@ -71,6 +71,14 @@ class ProfileStorage(private val context: Context) {
         prefs.edit().putString("scan_ports", gson.toJson(ports)).apply()
     }
 
+    fun saveShellBackend(backend: String) {
+        prefs.edit().putString("shell_backend", backend).apply()
+    }
+
+    fun loadShellBackend(): String {
+        return prefs.getString("shell_backend", "SHIZUKU") ?: "SHIZUKU"
+    }
+
     fun loadScanPorts(): List<Int> {
         val json = prefs.getString("scan_ports", null) ?: return listOf(22, 80, 443, 8080, 8443, 5000, 8123)
         val type = object : TypeToken<List<Int>>() {}.type
@@ -78,13 +86,13 @@ class ProfileStorage(private val context: Context) {
     }
 
     private fun defaultProfiles() = listOf(
-        IpProfile("Default 192.168.1.x", "192.168.1.248", 24, "192.168.1.1", "192.168.1.1"),
-        IpProfile("Default 192.168.0.x", "192.168.0.248", 24, "192.168.0.1", "192.168.0.1"),
-        IpProfile("Default 192.168.188.x", "192.168.188.248", 24, "192.168.188.100", "119.29.29.29"),
-        IpProfile("Ubiquiti 192.168.1.x", "192.168.1.248", 24, "192.168.1.1", "192.168.1.1"),
-        IpProfile("MikroTik 192.168.88.x", "192.168.88.248", 24, "192.168.88.1", "192.168.88.1"),
-        IpProfile("TP-Link 192.168.0.x", "192.168.0.248", 24, "192.168.0.1", "192.168.0.1"),
-        IpProfile("Cisco 10.0.0.x", "10.0.0.248", 24, "10.0.0.1", "10.0.0.1"),
+        IpProfile("TP-Link/D-Link 192.168.0.x", "192.168.0.248", 24, "192.168.0.1", "192.168.0.1"),
+        IpProfile("Linksys/Asus 192.168.1.x", "192.168.1.248", 24, "192.168.1.1", "192.168.1.1"),
+        IpProfile("Belkin 192.168.2.x", "192.168.2.248", 24, "192.168.2.1", "192.168.2.1"),
+        IpProfile("D-Link/Tenda 192.168.10.x", "192.168.10.248", 24, "192.168.10.1", "192.168.10.1"),
+        IpProfile("Modem/ONT 192.168.100.x", "192.168.100.248", 24, "192.168.100.1", "192.168.100.1"),
+        IpProfile("OpenVPN 10.8.0.x", "10.8.0.248", 24, "10.8.0.1", "10.8.0.1"),
+        IpProfile("Cisco/Enterprise 10.0.0.x", "10.0.0.248", 24, "10.0.0.1", "10.0.0.1"),
     )
 
     data class IpProfile(

@@ -8,8 +8,10 @@ import androidx.lifecycle.viewModelScope
 import com.ethconfig.app.data.ProfileStorage
 import com.ethconfig.app.net.EthernetHelper
 import com.ethconfig.app.net.SshHelper
-import com.ethconfig.app.shell.ShizukuShell
+import com.ethconfig.app.shell.ShellBackend
+import com.ethconfig.app.shell.ShellManager
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,8 +38,13 @@ class MainViewModel(
     fun getContext(): Context = context
 
     init {
+        val savedBackend = runCatching {
+            ShellBackend.valueOf(profileStorage.loadShellBackend())
+        }.getOrDefault(ShellBackend.SHIZUKU)
+        ShellManager.setBackend(savedBackend)
         refreshStatus()
         _uiState.update { it.copy(
+            activeBackend = savedBackend,
             profiles = profileStorage.loadProfiles(),
             quickCommands = profileStorage.loadQuickCommands(),
             savedAccounts = profileStorage.loadSshAccounts(),
@@ -47,20 +54,63 @@ class MainViewModel(
 
     fun refreshStatus() {
         val status = ethernetHelper.getNetworkStatus()
-        val shizukuOk = ShizukuShell.isAvailable()
-        val shizukuPerm = ShizukuShell.hasPermission()
+        val shizukuOk = ShellManager.isShizukuAvailable()
+        val shizukuPerm = ShellManager.hasShizukuPermission()
         _uiState.update {
             it.copy(
                 networkStatus = status,
                 shizukuAvailable = shizukuOk,
                 shizukuHasPermission = shizukuPerm,
+                rootAuthorized = ShellManager.isRootAuthorized(),
                 selectedInterface = it.selectedInterface ?: status.interfaceName
             )
+        }
+        // `su` detection may spawn a short-lived process; keep it off the main thread.
+        viewModelScope.launch(Dispatchers.IO) {
+            val detected = ShellManager.isRootAvailable()
+            _uiState.update { it.copy(rootAvailable = detected) }
+        }
+        // IPv6 acquisition method needs `ip -6 route show`; only run when a
+        // privilege backend is actually authorized (avoids triggering su prompts).
+        viewModelScope.launch {
+            val acq = ethernetHelper.getIpv6Acquisition(status.interfaceName)
+            _uiState.update { state ->
+                val ns = state.networkStatus ?: return@update state
+                state.copy(networkStatus = ns.copy(ipv6Acquisition = acq))
+            }
         }
     }
 
     fun requestShizukuPermission() {
-        ShizukuShell.requestPermission(1001)
+        ShellManager.requestShizukuPermission(1001)
+    }
+
+    fun onShizukuPermissionResult(granted: Boolean) {
+        _uiState.update { it.copy(shizukuHasPermission = granted) }
+        if (granted && ShellManager.getBackend() == ShellBackend.SHIZUKU) {
+            _uiState.update { it.copy(activeBackend = ShellBackend.SHIZUKU) }
+        }
+    }
+
+    fun setBackend(backend: ShellBackend) {
+        ShellManager.setBackend(backend)
+        profileStorage.saveShellBackend(backend.name)
+        _uiState.update { it.copy(activeBackend = backend) }
+    }
+
+    fun requestRootAuthorization() {
+        _uiState.update { it.copy(rootChecking = true) }
+        viewModelScope.launch {
+            val authorized = ShellManager.refreshRootAuthorization()
+            _uiState.update {
+                it.copy(rootChecking = false, rootAvailable = true, rootAuthorized = authorized)
+            }
+            if (authorized) {
+                ShellManager.setBackend(ShellBackend.ROOT)
+                profileStorage.saveShellBackend(ShellBackend.ROOT.name)
+                _uiState.update { it.copy(activeBackend = ShellBackend.ROOT) }
+            }
+        }
     }
 
     fun setSelectedInterface(iface: String) {
@@ -102,9 +152,17 @@ class MainViewModel(
             val iface = _uiState.value.selectedInterface
             _uiState.update { it.copy(configuring = true) }
             val result = ethernetHelper.resetIp(iface)
-            _uiState.update { it.copy(configuring = false, configResult = result) }
-            delay(1500)
-            refreshStatus()
+            if (result.code == "WIFI_REDIRECT") {
+                val intent = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                _uiState.update { it.copy(configuring = false, configResult = result) }
+            } else {
+                _uiState.update { it.copy(configuring = false, configResult = result) }
+                delay(1500)
+                refreshStatus()
+            }
         }
     }
 
@@ -118,7 +176,7 @@ class MainViewModel(
                 val result = ethernetHelper.ping(host)
                 val time = timeFormat.format(Date())
                 val log = if (result.reachable) {
-                    "[$time] Reply from $host: time=${result.timeMs}ms"
+                    "[$time] Reply from $host: time=${formatMs(result.timeMs)}ms"
                 } else {
                     "[$time] Request timed out / 请求超时"
                 }
@@ -137,46 +195,58 @@ class MainViewModel(
         _uiState.update { it.copy(isContinuousPinging = false) }
     }
 
-    fun scanPorts(host: String) {
+    private fun formatMs(ms: Double): String {
+        if (ms % 1.0 == 0.0) return ms.toLong().toString()
+        return ms.toString()
+    }
+
+    // --- Network Scanner ---
+
+    /**
+     * Unified nmap-style scan. If [target] looks like a subnet (contains "/"),
+     * it performs host discovery + per-host port scan; otherwise it port-scans
+     * a single host.
+     */
+    fun scan(target: String, mode: EthernetHelper.ScanMode) {
+        val customPorts = _uiState.value.scanPorts
+        val isSubnet = target.contains("/")
         viewModelScope.launch {
-            val ports = _uiState.value.scanPorts
-            _uiState.update { it.copy(scanning = true, openServices = emptyList(), lastScanHost = host) }
-            val found = ethernetHelper.scanPorts(host, ports)
-            val mapped = found.map { s -> DiscoveredService(s.port, s.type) }
-            _uiState.update { it.copy(scanning = false, openServices = mapped) }
+            _uiState.update {
+                it.copy(
+                    scanning = true,
+                    scanProgress = 0f,
+                    discoveredHosts = emptyList(),
+                    scanTarget = target,
+                    scanMode = mode
+                )
+            }
+            val discovered = if (isSubnet) {
+                ethernetHelper.scanSubnet(
+                    subnet = target,
+                    onProgress = { p -> _uiState.update { it.copy(scanProgress = p) } },
+                    scanMode = mode,
+                    customPorts = customPorts
+                ).map { h ->
+                    DiscoveredHost(
+                        ip = h.ip,
+                        rttMs = h.rttMs,
+                        hostname = h.hostname,
+                        services = h.services.map { s -> DiscoveredService(s.port, s.type) }
+                    )
+                }
+            } else {
+                val ports = EthernetHelper.resolvePorts(mode, customPorts)
+                val services = ethernetHelper.scanPorts(target, ports)
+                    .map { s -> DiscoveredService(s.port, s.type) }
+                listOf(DiscoveredHost(target, 0L, null, services))
+            }
+            _uiState.update { it.copy(scanning = false, scanProgress = 1f, discoveredHosts = discovered) }
         }
     }
 
     fun saveScanPorts(ports: List<Int>) {
         _uiState.update { it.copy(scanPorts = ports) }
         profileStorage.saveScanPorts(ports)
-    }
-
-    // --- IP Scanner ---
-
-    fun scanSubnet(subnet: String, scanMode: EthernetHelper.ScanMode = EthernetHelper.ScanMode.QUICK) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(
-                scanningIp = true,
-                scanSubnet = subnet,
-                discoveredHosts = emptyList(),
-                scanProgress = 0f,
-                scanMode = scanMode
-            ) }
-            val customPorts = _uiState.value.scanPorts
-            val hosts = ethernetHelper.scanSubnet(subnet, onProgress = { progress ->
-                _uiState.update { it.copy(scanProgress = progress) }
-            }, scanMode = scanMode, customPorts = customPorts)
-            val discovered = hosts.map { h ->
-                DiscoveredHost(
-                    ip = h.ip,
-                    rttMs = h.rttMs,
-                    hostname = h.hostname,
-                    services = h.services.map { s -> DiscoveredService(s.port, s.type) }
-                )
-            }
-            _uiState.update { it.copy(scanningIp = false, discoveredHosts = discovered, scanProgress = 1f) }
-        }
     }
 
     data class DiscoveredHost(
@@ -313,13 +383,16 @@ class MainViewModel(
         val networkStatus: EthernetHelper.NetworkStatus? = null,
         val shizukuAvailable: Boolean = false,
         val shizukuHasPermission: Boolean = false,
+        val rootAvailable: Boolean = false,
+        val rootAuthorized: Boolean = false,
+        val rootChecking: Boolean = false,
+        val activeBackend: ShellBackend = ShellBackend.SHIZUKU,
         val configuring: Boolean = false,
         val configResult: EthernetHelper.ConfigResult? = null,
         val isContinuousPinging: Boolean = false,
         val pingLogs: List<String> = emptyList(),
         val pingResult: EthernetHelper.PingResult? = null,
         val scanning: Boolean = false,
-        val openServices: List<DiscoveredService> = emptyList(),
         val profiles: List<ProfileStorage.IpProfile> = emptyList(),
         val selectedProfile: ProfileStorage.IpProfile? = null,
         val managementIp: String = "",
@@ -338,15 +411,22 @@ class MainViewModel(
         val sshError: String? = null,
         val quickCommands: List<CommandGroup> = emptyList(),
         val savedAccounts: List<SshAccount> = emptyList(),
-        val lastScanHost: String = "",
         val scanPorts: List<Int> = listOf(22, 80, 443, 8080, 8443, 5000, 8123),
-        // IP Scanner state
-        val scanSubnet: String = "",
-        val scanningIp: Boolean = false,
+        // Network Scanner state
+        val scanTarget: String = "",
         val scanProgress: Float = 0f,
         val discoveredHosts: List<DiscoveredHost> = emptyList(),
         val scanMode: EthernetHelper.ScanMode = EthernetHelper.ScanMode.QUICK
     ) {
         val scanProgressPercent: Int get() = (scanProgress * 100).toInt()
+
+        val shizukuReady: Boolean get() = shizukuAvailable && shizukuHasPermission
+
+        val rootReady: Boolean get() = rootAuthorized
+
+        val activeBackendReady: Boolean get() = when (activeBackend) {
+            ShellBackend.SHIZUKU -> shizukuReady
+            ShellBackend.ROOT -> rootReady
+        }
     }
 }

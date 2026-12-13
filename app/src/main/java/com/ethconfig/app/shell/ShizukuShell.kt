@@ -2,12 +2,14 @@ package com.ethconfig.app.shell
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuRemoteProcess
 
 /**
- * Execute shell commands via Shizuku
+ * Execute shell commands via Shizuku (ADB-level shell, no root needed).
  */
 object ShizukuShell {
 
@@ -26,49 +28,52 @@ object ShizukuShell {
     }
 
     /**
-     * 执行 Shell 命令
-     * 由于 Shizuku 13.x 中 newProcess 是私有的，我们通过反射强制调用
+     * Execute a shell command.
+     *
+     * Shizuku 13.x keeps `newProcess(String[], String[], String)` private, so we
+     * invoke it reflectively. The returned [ShizukuRemoteProcess] is a fully
+     * functional [java.lang.Process].
      */
     suspend fun exec(command: String): ShellResult = withContext(Dispatchers.IO) {
         try {
             if (!isAvailable()) return@withContext ShellResult(false, "", "Shizuku not running")
 
-            // 使用反射调用私有的 newProcess 方法
             val newProcessMethod = Shizuku::class.java.getDeclaredMethod(
-                "newProcess", 
-                Array<String>::class.java, 
-                Array<String>::class.java, 
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
                 String::class.java
             )
             newProcessMethod.isAccessible = true
-            
+
             val process = newProcessMethod.invoke(
-                null, 
-                arrayOf("sh", "-c", command), 
-                null, 
+                null,
+                arrayOf("sh", "-c", command),
+                null,
                 null
             ) as ShizukuRemoteProcess
 
-            val stdout = process.inputStream.bufferedReader().readText()
-            val stderr = process.errorStream.bufferedReader().readText()
-            val exitCode = process.waitFor()
+            val result = coroutineScope {
+                val stdout = async { process.inputStream.bufferedReader().use { it.readText() } }
+                val stderr = async { process.errorStream.bufferedReader().use { it.readText() } }
+                val code = process.waitFor()
+                Triple(code, stdout.await(), stderr.await())
+            }
+
+            val exitCode = result.first
+            val out = result.second
+            val err = result.third
 
             Log.d(TAG, "exec: $command -> $exitCode")
 
             if (exitCode == 0) {
-                ShellResult(true, stdout.trim(), "")
+                ShellResult(true, out.trim(), "")
             } else {
-                ShellResult(false, stdout.trim(), stderr.trim().ifEmpty { "Exit code: $exitCode" })
+                ShellResult(false, out.trim(), err.trim().ifEmpty { "Exit code: $exitCode" })
             }
         } catch (e: Exception) {
             Log.e(TAG, "exec failed", e)
             ShellResult(false, "", e.message ?: "Unknown error")
         }
     }
-
-    data class ShellResult(
-        val success: Boolean,
-        val stdout: String,
-        val stderr: String
-    )
 }

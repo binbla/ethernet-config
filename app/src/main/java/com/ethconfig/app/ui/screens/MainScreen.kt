@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.ethconfig.app.net.EthernetHelper
 import com.ethconfig.app.net.SshHelper
+import com.ethconfig.app.shell.ShellBackend
 import com.ethconfig.app.ui.MainViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,7 +116,7 @@ private fun MainContent(state: MainViewModel.UiState, viewModel: MainViewModel) 
     ) {
         item { StatusCard(state, viewModel) }
         item { InterfaceSelectionCard(state, viewModel) }
-        item { ShizukuStatusCard(state, viewModel) }
+        item { AuthorizationCard(state, viewModel) }
         item { IpConfigCard(state, viewModel) }
         item { PresetsSection(state, viewModel) }
         item { Spacer(modifier = Modifier.height(16.dp)) }
@@ -130,8 +131,7 @@ private fun ToolsScreen(state: MainViewModel.UiState, viewModel: MainViewModel) 
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item { ContinuousPingCard(state, viewModel) }
-        item { PortScanCard(state, viewModel) }
-        item { IpScannerCard(state, viewModel) }
+        item { NetworkScannerCard(state, viewModel) }
         item { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
@@ -182,6 +182,23 @@ private fun StatusCard(state: MainViewModel.UiState, viewModel: MainViewModel) {
                 StatusRow("Local IP", status.ipAddress ?: "—")
                 StatusRow("Gateway", status.gateway ?: "—")
                 StatusRow("DNS", status.dns.firstOrNull() ?: "—")
+
+                if (status.ipv6Addresses.isNotEmpty() || status.ipv6Acquisition != null) {
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "IPv6",
+                        color = Color.White.copy(alpha = 0.7f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    status.ipv6Acquisition?.let { StatusRow("Method", it) }
+                    StatusBlock("Address", status.ipv6Addresses)
+                    StatusRow("Gateway", status.ipv6Gateway ?: "—")
+                    StatusRow("DNS", status.ipv6Dns.firstOrNull() ?: "—")
+                }
             }
         }
     }
@@ -201,6 +218,13 @@ private fun InterfaceSelectionCard(state: MainViewModel.UiState, viewModel: Main
                 Text("Select Interface", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             }
             Spacer(Modifier.height(12.dp))
+            if (interfaces.isEmpty()) {
+                Text(
+                    "No ethernet interface detected. Connect a USB ethernet adapter.",
+                    fontSize = 13.sp,
+                    color = Color.Gray
+                )
+            }
             interfaces.forEach { iface ->
                 val isSelected = state.selectedInterface == iface.name
                 val icon = if (iface.type == EthernetHelper.InterfaceType.WIFI) "📶" else "🖥"
@@ -243,40 +267,113 @@ private fun InterfaceSelectionCard(state: MainViewModel.UiState, viewModel: Main
 }
 
 @Composable
-private fun ShizukuStatusCard(state: MainViewModel.UiState, viewModel: MainViewModel) {
-    val isReady = state.shizukuAvailable && state.shizukuHasPermission
+private fun AuthorizationCard(state: MainViewModel.UiState, viewModel: MainViewModel) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isReady) Color(0xFFE8F5E9) else Color(0xFFFFF3E0)
-        )
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("Privilege Engine", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Select how the app gains shell access for network configuration",
+                fontSize = 12.sp,
+                color = Color.Gray
+            )
+            Spacer(Modifier.height(8.dp))
+
+            BackendRow(
+                selected = state.activeBackend == ShellBackend.SHIZUKU,
+                onSelect = { viewModel.setBackend(ShellBackend.SHIZUKU) },
+                title = "Shizuku",
+                subtitle = "ADB-level shell, no root required",
+                ready = state.shizukuReady,
+                status = when {
+                    !state.shizukuAvailable -> "Not running"
+                    !state.shizukuHasPermission -> "Waiting for authorization"
+                    else -> "Authorized & Running"
+                },
+                actionLabel = if (state.shizukuAvailable && !state.shizukuHasPermission) "Grant" else null,
+                onAction = { viewModel.requestShizukuPermission() }
+            )
+
+            BackendRow(
+                selected = state.activeBackend == ShellBackend.ROOT,
+                onSelect = { viewModel.setBackend(ShellBackend.ROOT) },
+                title = "Root",
+                subtitle = "Uses the device su manager (Magisk / KernelSU)",
+                ready = state.rootReady,
+                status = when {
+                    !state.rootAvailable -> "Root not detected"
+                    !state.rootAuthorized -> "Not authorized yet"
+                    else -> "Authorized"
+                },
+                actionLabel = when {
+                    state.rootChecking -> null
+                    !state.rootAuthorized -> "Grant Root"
+                    else -> null
+                },
+                onAction = { viewModel.requestRootAuthorization() },
+                loading = state.rootChecking
+            )
+        }
+    }
+}
+
+@Composable
+private fun BackendRow(
+    selected: Boolean,
+    onSelect: () -> Unit,
+    title: String,
+    subtitle: String,
+    ready: Boolean,
+    status: String,
+    actionLabel: String?,
+    onAction: () -> Unit,
+    loading: Boolean = false
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .clickable(onClick = onSelect),
+        shape = RoundedCornerShape(8.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        border = if (selected) null else androidx.compose.foundation.BorderStroke(1.dp, Color.LightGray.copy(alpha = 0.5f))
     ) {
         Row(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                if (isReady) Icons.Default.CheckCircle else Icons.Default.Warning,
-                contentDescription = null,
-                tint = if (isReady) Color(0xFF2E7D32) else Color(0xFFE65100),
-                modifier = Modifier.size(32.dp)
-            )
-            Spacer(Modifier.width(16.dp))
+            RadioButton(selected = selected, onClick = onSelect)
+            Spacer(Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("Shizuku Engine", fontWeight = FontWeight.Bold, color = Color.DarkGray)
                 Text(
-                    text = if (!state.shizukuAvailable) "Not running" else if (!state.shizukuHasPermission) "Waiting for authorization" else "Authorized & Running",
-                    fontSize = 13.sp,
-                    color = if (isReady) Color(0xFF2E7D32) else Color(0xFFE65100)
+                    title,
+                    fontWeight = FontWeight.Bold,
+                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                )
+                Text(subtitle, fontSize = 11.sp, color = Color.Gray)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    status,
+                    fontSize = 12.sp,
+                    color = if (ready) Color(0xFF2E7D32) else Color(0xFFE65100)
                 )
             }
-            if (state.shizukuAvailable && !state.shizukuHasPermission) {
+            if (loading) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+            } else if (actionLabel != null) {
                 Button(
-                    onClick = { viewModel.requestShizukuPermission() },
-                    shape = RoundedCornerShape(8.dp)
+                    onClick = onAction,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
-                    Text("Grant")
+                    Text(actionLabel, fontSize = 12.sp)
                 }
             }
         }
@@ -350,7 +447,7 @@ private fun IpConfigCard(state: MainViewModel.UiState, viewModel: MainViewModel)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(
                     onClick = { viewModel.setStaticIp(ip, prefix.toIntOrNull() ?: 24, gateway, dns.ifBlank { gateway }) },
-                    enabled = ip.isNotBlank() && gateway.isNotBlank() && !state.configuring && state.selectedInterface != null,
+                    enabled = ip.isNotBlank() && gateway.isNotBlank() && !state.configuring && state.selectedInterface != null && state.activeBackendReady,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(12.dp)
@@ -504,16 +601,23 @@ private fun ContinuousPingCard(state: MainViewModel.UiState, viewModel: MainView
 }
 
 @Composable
-private fun PortScanCard(state: MainViewModel.UiState, viewModel: MainViewModel) {
-    var host by remember { mutableStateOf(state.lastScanHost) }
-    var showPorts by remember { mutableStateOf(false) }
+private fun NetworkScannerCard(state: MainViewModel.UiState, viewModel: MainViewModel) {
+    var target by remember { mutableStateOf(state.scanTarget) }
+    var scanMode by remember { mutableStateOf(state.scanMode) }
+    var showCustomPorts by remember { mutableStateOf(false) }
     var portInput by remember { mutableStateOf(state.scanPorts.joinToString(", ")) }
-    
-    LaunchedEffect(Unit) {
-        if (host.isBlank()) {
-            host = state.networkStatus?.gateway ?: ""
+
+    val gateway = state.networkStatus?.gateway
+    val localIp = state.networkStatus?.ipAddress
+
+    LaunchedEffect(gateway, localIp) {
+        if (target.isBlank()) {
+            val candidate = gateway ?: localIp?.substringBeforeLast(".")?.let { "$it.0/24" } ?: ""
+            if (candidate.isNotBlank()) target = candidate
         }
     }
+
+    val isSubnet = target.contains("/")
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -521,14 +625,54 @@ private fun PortScanCard(state: MainViewModel.UiState, viewModel: MainViewModel)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("🔍 Port Scanner", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                TextButton(onClick = { showPorts = !showPorts }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text(if (showPorts) "Hide Ports" else "Ports (${state.scanPorts.size})", fontSize = 12.sp)
+                Text("🔍 Network Scanner", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                TextButton(onClick = { showCustomPorts = !showCustomPorts }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(if (showCustomPorts) "Hide Ports" else "Custom Ports", fontSize = 12.sp)
                 }
             }
 
-            // Editable port list
-            if (showPorts) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = target,
+                onValueChange = { target = it },
+                label = { Text("Target (IP or subnet x.x.x.0/24)") },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true,
+                textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
+            )
+
+            Spacer(Modifier.height(10.dp))
+            Text("端口范围", fontSize = 12.sp, color = Color.Gray)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = scanMode == EthernetHelper.ScanMode.QUICK,
+                    onClick = { scanMode = EthernetHelper.ScanMode.QUICK },
+                    label = { Text("Quick (${EthernetHelper.COMMON_PORTS.size})", fontSize = 12.sp) },
+                    enabled = !state.scanning
+                )
+                FilterChip(
+                    selected = scanMode == EthernetHelper.ScanMode.TOP_100,
+                    onClick = { scanMode = EthernetHelper.ScanMode.TOP_100 },
+                    label = { Text("Top 100", fontSize = 12.sp) },
+                    enabled = !state.scanning
+                )
+                FilterChip(
+                    selected = scanMode == EthernetHelper.ScanMode.ALL,
+                    onClick = { scanMode = EthernetHelper.ScanMode.ALL },
+                    label = { Text("All ports", fontSize = 12.sp) },
+                    enabled = !state.scanning
+                )
+                FilterChip(
+                    selected = scanMode == EthernetHelper.ScanMode.CUSTOM,
+                    onClick = { scanMode = EthernetHelper.ScanMode.CUSTOM },
+                    label = { Text("Custom", fontSize = 12.sp) },
+                    enabled = !state.scanning
+                )
+            }
+
+            if (scanMode == EthernetHelper.ScanMode.CUSTOM || showCustomPorts) {
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = portInput,
@@ -536,7 +680,6 @@ private fun PortScanCard(state: MainViewModel.UiState, viewModel: MainViewModel)
                     label = { Text("Ports (comma separated)") },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(8.dp),
-                    singleLine = false,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
                     placeholder = { Text("22, 80, 443, 8080, ...") }
                 )
@@ -552,32 +695,29 @@ private fun PortScanCard(state: MainViewModel.UiState, viewModel: MainViewModel)
                                 .distinct()
                             viewModel.saveScanPorts(ports)
                             portInput = ports.joinToString(", ")
-                            showPorts = false
                         },
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) { Text("Save", fontSize = 12.sp) }
                 }
-                Spacer(Modifier.height(8.dp))
             }
 
-            Spacer(Modifier.height(8.dp))
-            
-            OutlinedTextField(
-                value = host, 
-                onValueChange = { host = it }, 
-                label = { Text("Target IP Address") }, 
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                singleLine = true
+            Spacer(Modifier.height(6.dp))
+            Text(
+                when (scanMode) {
+                    EthernetHelper.ScanMode.QUICK -> "扫描 ${EthernetHelper.COMMON_PORTS.size} 个常用端口"
+                    EthernetHelper.ScanMode.TOP_100 -> "扫描 nmap Top 100 端口"
+                    EthernetHelper.ScanMode.ALL -> "扫描全部 1-65535 端口（建议仅对单个 IP 使用，可能较慢）"
+                    EthernetHelper.ScanMode.CUSTOM -> "自定义端口: ${state.scanPorts.joinToString(", ")}"
+                },
+                fontSize = 11.sp, color = Color.Gray
             )
-            
+
             Spacer(Modifier.height(12.dp))
-            
             Button(
-                onClick = { viewModel.scanPorts(host) }, 
-                modifier = Modifier.fillMaxWidth(), 
-                enabled = !state.scanning && host.isNotBlank(),
+                onClick = { viewModel.scan(target, scanMode) },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !state.scanning && target.isNotBlank(),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 if (state.scanning) {
@@ -585,150 +725,21 @@ private fun PortScanCard(state: MainViewModel.UiState, viewModel: MainViewModel)
                     Spacer(Modifier.width(8.dp))
                     Text("Scanning...")
                 } else {
-                    Text("Scan ${state.scanPorts.size} Ports")
-                }
-            }
-            
-            if (state.openServices.isNotEmpty()) {
-                Spacer(Modifier.height(12.dp))
-                Text("Open Ports Found:", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                FlowRow(
-                    modifier = Modifier.padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    state.openServices.forEach { svc ->
-                        when (svc.type) {
-                            "SSH" -> {
-                                SuggestionChip(
-                                    onClick = { 
-                                        viewModel.setSshVisible(true, host)
-                                    },
-                                    label = { Text("${svc.type}:${svc.port} 🔐") },
-                                    icon = { Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(14.dp)) }
-                                )
-                            }
-                            "HTTP", "HTTPS" -> {
-                                val url = if (svc.type == "HTTPS" || svc.port == 443) "https://$host:${svc.port}" else "http://$host:${svc.port}"
-                                SuggestionChip(
-                                    onClick = { 
-                                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        viewModel.getContext()?.startActivity(intent)
-                                    },
-                                    label = { Text("${svc.type}:${svc.port}") },
-                                    icon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp)) }
-                                )
-                            }
-                            else -> {
-                                SuggestionChip(
-                                    onClick = {  },
-                                    label = { Text("${svc.type}:${svc.port}") },
-                                    icon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp)) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun FlowRow(
-    modifier: Modifier = Modifier,
-    horizontalArrangement: Arrangement.Horizontal = Arrangement.Start,
-    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
-    content: @Composable () -> Unit
-) {
-    androidx.compose.foundation.layout.FlowRow(
-        modifier = modifier,
-        horizontalArrangement = horizontalArrangement,
-        verticalArrangement = verticalArrangement,
-        content = { content() }
-    )
-}
-
-@Composable
-private fun IpScannerCard(state: MainViewModel.UiState, viewModel: MainViewModel) {
-    var subnet by remember { mutableStateOf(state.scanSubnet) }
-    var scanMode by remember { mutableStateOf(EthernetHelper.ScanMode.QUICK) }
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text("🌐 IP Scanner", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = subnet,
-                    onValueChange = { subnet = it },
-                    label = { Text("Subnet (x.x.x.0/24)") },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
-                )
-                Spacer(Modifier.width(8.dp))
-                Button(
-                    onClick = { viewModel.scanSubnet(subnet, scanMode) },
-                    enabled = !state.scanningIp && subnet.isNotBlank(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    if (state.scanningIp) {
-                        CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
-                    } else {
-                        Text(when (scanMode) {
-                            EthernetHelper.ScanMode.QUICK -> "Scan"
-                            EthernetHelper.ScanMode.CUSTOM -> "🎯 Scan"
-                        })
-                    }
+                    Text(if (isSubnet) "Scan Subnet" else "Scan Host")
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            Text("扫描模式", fontSize = 12.sp, color = Color.Gray)
-            Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = scanMode == EthernetHelper.ScanMode.QUICK,
-                    onClick = { scanMode = EthernetHelper.ScanMode.QUICK },
-                    label = { Text("快速", fontSize = 12.sp) },
-                    enabled = !state.scanningIp
-                )
-                FilterChip(
-                    selected = scanMode == EthernetHelper.ScanMode.CUSTOM,
-                    onClick = { scanMode = EthernetHelper.ScanMode.CUSTOM },
-                    label = { Text("🎯 自定义端口 (${state.scanPorts.size})", fontSize = 12.sp) },
-                    enabled = !state.scanningIp
-                )
-            }
-            Text(
-                text = when (scanMode) {
-                    EthernetHelper.ScanMode.QUICK -> "扫描 ${EthernetHelper.COMMON_PORTS.size} 个常用端口（存活判定也用这些端口）"
-                    EthernetHelper.ScanMode.CUSTOM -> "扫描自定义端口: ${state.scanPorts.joinToString(", ")}（存活判定也用这些端口）"
-                },
-                fontSize = 11.sp, color = Color.Gray, modifier = Modifier.padding(top = 4.dp)
-            )
-
-            if (state.scanningIp) {
+            if (state.scanning) {
                 Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { state.scanProgress },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                LinearProgressIndicator(progress = { state.scanProgress }, modifier = Modifier.fillMaxWidth())
                 Text("${state.scanProgressPercent}%", fontSize = 12.sp, color = Color.Gray)
             }
 
             if (state.discoveredHosts.isNotEmpty()) {
                 Spacer(Modifier.height(12.dp))
-                Text("${state.discoveredHosts.size} hosts found", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("${state.discoveredHosts.size} host(s) found", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 Spacer(Modifier.height(6.dp))
-                LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
                     items(state.discoveredHosts) { host ->
                         Surface(
                             color = Color(0xFFF5F5F5),
@@ -746,21 +757,18 @@ private fun IpScannerCard(state: MainViewModel.UiState, viewModel: MainViewModel
                                     Text("RTT ${host.rttMs}ms", fontSize = 11.sp, color = Color.Gray)
                                 }
                                 if (host.services.isNotEmpty()) {
-                                    Spacer(Modifier.height(4.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Spacer(Modifier.height(6.dp))
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
                                         host.services.forEach { svc ->
-                                            val (label, color) = when (svc.type) {
-                                                "SSH" -> "SSH:${svc.port}" to Color(0xFF2E7D32)
-                                                "HTTP" -> "HTTP:${svc.port}" to Color(0xFF1565C0)
-                                                "HTTPS" -> "HTTPS:${svc.port}" to Color(0xFF1565C0)
-                                                else -> "${svc.type}:${svc.port}" to Color.Gray
-                                            }
-                                            Surface(color = color.copy(alpha = 0.15f), shape = RoundedCornerShape(4.dp)) {
-                                                Text(label, fontSize = 10.sp, color = color, fontFamily = FontFamily.Monospace,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
-                                            }
+                                            ServiceChip(host.ip, svc, viewModel)
                                         }
                                     }
+                                } else {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text("No open ports", fontSize = 11.sp, color = Color.Gray)
                                 }
                             }
                         }
@@ -769,6 +777,50 @@ private fun IpScannerCard(state: MainViewModel.UiState, viewModel: MainViewModel
             }
         }
     }
+}
+
+@Composable
+private fun ServiceChip(host: String, svc: MainViewModel.DiscoveredService, viewModel: MainViewModel) {
+    when (svc.type) {
+        "SSH" -> SuggestionChip(
+            onClick = { viewModel.setSshVisible(true, host) },
+            label = { Text("SSH:${svc.port} 🔐") },
+            icon = { Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(14.dp)) }
+        )
+        "HTTP", "HTTPS" -> {
+            val url = if (svc.type == "HTTPS" || svc.port == 443 || svc.port == 8443) "https://$host:${svc.port}" else "http://$host:${svc.port}"
+            SuggestionChip(
+                onClick = {
+                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                    intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    viewModel.getContext().startActivity(intent)
+                },
+                label = { Text("${svc.type}:${svc.port}") },
+                icon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp)) }
+            )
+        }
+        else -> SuggestionChip(
+            onClick = { },
+            label = { Text("${svc.type}:${svc.port}") },
+            icon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp)) }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FlowRow(
+    modifier: Modifier = Modifier,
+    horizontalArrangement: Arrangement.Horizontal = Arrangement.Start,
+    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
+    content: @Composable () -> Unit
+) {
+    androidx.compose.foundation.layout.FlowRow(
+        modifier = modifier,
+        horizontalArrangement = horizontalArrangement,
+        verticalArrangement = verticalArrangement,
+        content = { content() }
+    )
 }
 
 @Composable
@@ -803,5 +855,23 @@ private fun StatusRow(label: String, value: String) {
     ) {
         Text(label, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
         Text(value, color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun StatusBlock(label: String, values: List<String>) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+    ) {
+        Text(label, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        if (values.isEmpty()) {
+            Text("—", color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+        } else {
+            values.forEach { v ->
+                Text(v, color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            }
+        }
     }
 }
